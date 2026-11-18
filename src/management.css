@@ -18,7 +18,13 @@
 .post-action.delete { color: #a66b62; border-color: #efe3e0; }
 .post-action.delete:hover { background: #fff7f5; }
 .composer-modal textarea { width: 100%; min-height: 72px; resize: vertical; padding: 9px 10px; border: 1px solid #e5e8e1; border-radius: 7px; outline: none; color: #41473e; background: white; font-size: 13px; }
-.composer-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.post-composer { grid-template-columns: minmax(0,1fr) minmax(0,1fr); width: min(100%, 1000px); max-height: min(92vh, 900px); overflow-y: auto; align-content: start; }
+.post-composer .composer-wide,.post-composer .composer-main-grid { grid-column: 1 / -1; }
+.composer-main-grid { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(280px,.95fr); gap: 18px; align-items: start; }
+.composer-copy-column,.composer-settings-column { display: grid; gap: 14px; min-width: 0; }
+.post-composer .composer-settings-column .modal-note { align-self: start; }
+.post-composer .modal-submit { min-height: 44px; }
+.composer-label-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .ai-draft-button { flex: 0 0 auto; border: 1px solid #dce7d5; border-radius: 7px; padding: 5px 8px; background: #f5f8f2; color: #5f7b56; font: inherit; font-size: 10px; font-weight: 700; }
 .ai-draft-button:hover:not(:disabled) { background: #ebf2e6; }
 .ai-draft-button:disabled { cursor: wait; opacity: .55; }
@@ -64,6 +70,9 @@
 .auto-publish-toggle strong { color: #53694d; font-size: 12px; }
 .auto-publish-toggle small { color: #858d7d; font-size: 10px; font-weight: 400; line-height: 1.5; }
 @media (max-width: 740px) {
+  .post-composer { grid-template-columns: minmax(0,1fr); width: 100%; max-height: 90vh; padding: 17px; }
+  .composer-main-grid { grid-template-columns: minmax(0,1fr); gap: 14px; }
+  .post-composer .composer-wide,.post-composer .composer-main-grid { grid-column: 1; }
   .post-management { padding: 14px 11px; }
   .post-management .post-row { flex-wrap: wrap; }
   .post-action { margin-top: 4px; }

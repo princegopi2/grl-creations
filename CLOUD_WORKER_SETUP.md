@@ -51,6 +51,12 @@ The worker uses the same encryption key to refresh and save tokens. Back it up i
 
 Set `VITE_WORKER_API_URL` to the worker's HTTPS base address in the website host's build settings. This value is public; it is only an address. The website calls the provider's `/oauth/.../start` route with the signed-in Supabase access token. The worker checks that token and workspace membership, stores a single-use OAuth state, then returns to the allowed website after authorization. Keep Meta app secrets in the Worker only.
 
+## AI-assisted drafting
+
+The `/ai/youtube-copy` and `/ai/video-summary` routes use the Worker's `AI` binding declared in `worker/wrangler.toml`; no AI key or credential is placed in the website. Keep `DAYFRAME_WEB_APP_ORIGINS` in sync with the hosted website origin, or these routes return 403. Both routes verify the signed-in Supabase access token and workspace membership before calling Cloudflare AI.
+
+Video analysis (`/ai/video-summary`) accepts exactly three JPEG frame samples from one library video. It sends those sampled frames and the filename to `@cf/google/gemma-4-26b-a4b-it` and drafts a summary, title, and description together. Video audio is not analyzed. The route caps request size and frame data, and checks the returned text against YouTube limits (title under 100 characters without angle brackets, description under 5,000 UTF-8 bytes without angle brackets). AI calls happen only when the user clicks an AI action; nothing calls them automatically. Cloudflare AI usage counts against the account's Workers AI allowance and may incur charges, so review the limits before encouraging heavy use.
+
 ## Local developer start
 
 After setting the environment variables in the current PowerShell session, run `npm run worker` from the project folder. The worker exits at startup if required secrets are missing or `DAYFRAME_WORKER_ENABLED` is not exactly `true`. To stop it, press **Ctrl+C** in that terminal.

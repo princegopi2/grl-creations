@@ -359,6 +359,19 @@ export const cloudStore = {
     if (!response.ok || !result.value) throw new Error(result.error || `AI writing could not finish (${response.status}).`)
     return result.value
   },
+  async analyzeYoutubeVideo(input: { videoName: string; frames: string[] }): Promise<{ summary: string; title: string; description: string }> {
+    if (!workerApiUrl) throw new Error('Video analysis is not configured for this hosted workspace yet.')
+    const { supabase: client, workspaceId } = requireCloudIdentity()
+    const accessToken = await getStorageAccessToken(client, 'Could not read your secure session')
+    const response = await fetch(`${workerApiUrl}/ai/video-summary`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId, ...input }),
+    })
+    const result = await response.json().catch(() => ({})) as { summary?: string; title?: string; description?: string; error?: string }
+    if (!response.ok || !result.summary || !result.title || !result.description) throw new Error(result.error || `Video analysis could not finish (${response.status}).`)
+    return { summary: result.summary, title: result.title, description: result.description }
+  },
   async scheduleYoutubeDelivery(): Promise<never> { throw new Error('Cloud scheduled publishing is not active until the hosted worker is deployed.') },
   async refreshYoutubeDelivery(): Promise<never> { throw new Error('Cloud delivery status is not available until the hosted publishing worker is deployed.') },
 }

@@ -11,6 +11,47 @@ import './media-preview.css'
 
 type View = 'Overview' | 'Calendar' | 'Video library' | 'AI Studio' | 'Accounts' | 'Settings'
 type VideoPreview = { video: VideoRecord; url: string }
+
+async function extractVideoFrames(url: string): Promise<string[]> {
+  const video = document.createElement('video')
+  video.crossOrigin = 'anonymous'
+  video.muted = true
+  video.playsInline = true
+  video.preload = 'auto'
+  video.src = url
+  const waitFor = (eventName: 'loadedmetadata' | 'seeked') => new Promise<void>((resolve, reject) => {
+    const onError = () => { cleanup(); reject(new Error('The selected video could not be read in this browser. Try an MP4 or MOV video.')) }
+    const onEvent = () => { cleanup(); resolve() }
+    const cleanup = () => { video.removeEventListener(eventName, onEvent); video.removeEventListener('error', onError) }
+    video.addEventListener(eventName, onEvent, { once: true })
+    video.addEventListener('error', onError, { once: true })
+  })
+  try {
+    const metadata = waitFor('loadedmetadata')
+    video.load()
+    await metadata
+    if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error('This video has no readable duration.')
+    const canvas = document.createElement('canvas')
+    const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight))
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('This browser could not prepare video frames for analysis.')
+    const frames: string[] = []
+    for (const fraction of [0.12, 0.5, 0.88]) {
+      const seeked = waitFor('seeked')
+      video.currentTime = Math.min(video.duration - 0.05, Math.max(0, video.duration * fraction))
+      await seeked
+      context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      frames.push(canvas.toDataURL('image/jpeg', 0.55))
+    }
+    return frames
+  } finally {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+  }
+}
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> }
 
 const navItems: { label: View; icon: string }[] = [
@@ -69,7 +110,7 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
   const [accountPlatformToAdd, setAccountPlatformToAdd] = useState<SocialPlatform | null>(null)
   const [uploadProgress, setUploadProgress] = useState<{ name: string; loaded: number; total: number; index: number; count: number } | null>(null)
   const [showComposer, setShowComposer] = useState(false)
-  const [aiDrafting, setAiDrafting] = useState<'title' | 'description' | null>(null)
+  const [aiDrafting, setAiDrafting] = useState<'video' | 'title' | 'description' | null>(null)
   const [infoPanel, setInfoPanel] = useState<'help' | 'roadmap' | null>(null)
   const [editingPost, setEditingPost] = useState<PostRecord | null>(null)
   const [copySourcePost, setCopySourcePost] = useState<PostRecord | null>(null)
@@ -401,6 +442,36 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
     }
   }
 
+  async function analyzeSelectedVideo() {
+    const form = postForm.current
+    if (!form) return
+    const videoId = String(new FormData(form).get('videoId') || '')
+    const video = files.find((file) => file.id === videoId)
+    if (!video) {
+      notify('Choose a video first, then AI can analyze it and draft the post details.')
+      return
+    }
+    setAiDrafting('video')
+    try {
+      const url = await store.getVideoUrl(video)
+      const frames = await extractVideoFrames(url)
+      const draft = await cloudStore.analyzeYoutubeVideo({ videoName: video.name, frames })
+      const values: Record<string, string> = { aiBrief: draft.summary, title: draft.title, caption: draft.description }
+      for (const [name, value] of Object.entries(values)) {
+        const target = form.elements.namedItem(name)
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+          target.value = value
+          target.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+      }
+      notify('Video summary, title, and description drafted. Review them before saving.')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not analyze this video. Try an MP4 or MOV video and try again.')
+    } finally {
+      setAiDrafting(null)
+    }
+  }
+
   async function scheduleYoutube(post: PostRecord, deliveryId: string, accountName: string) {
     const when = post.scheduledAt ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(post.scheduledAt)) : 'the selected time'
     if (!window.confirm(`Upload “${post.title}” to ${accountName} now? YouTube will keep it private until ${when}, then publish it automatically.`)) return
@@ -649,19 +720,25 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
         </section>
       </div>}
       {showComposer && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) { setShowComposer(false); setEditingPost(null); setCopySourcePost(null) } }}>
-        <form className="composer-modal" ref={postForm} onSubmit={savePostForm}>
-          <div className="modal-head"><div><div className="section-kicker">{editingPost ? 'EDIT CONTENT' : copySourcePost ? 'NEW PLATFORM VERSION' : 'NEW CONTENT'}</div><h2>{editingPost ? 'Update your post' : copySourcePost ? 'Adapt this post' : 'Prepare a post'}</h2></div><button type="button" className="close-button" onClick={() => { setShowComposer(false); setEditingPost(null); setCopySourcePost(null) }} aria-label="Close">×</button></div>
-          {copySourcePost && <div className="modal-note">This makes a separate draft from “{copySourcePost.title}.” The original post stays unchanged. Choose the new platform, update its account profiles and caption, then set its schedule.</div>}
-          <label>Video summary for AI<textarea name="aiBrief" placeholder="What happens in the video? Add the topic, key message, or details you want included." rows={2} /><small>Only this summary and the selected video’s filename go to Cloudflare AI; the video itself is not analyzed. Cloudflare includes 10,000 free neurons per day. Paid plans may charge beyond that allowance.</small></label>
-          <label><span className="composer-label-row"><span>Post title</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void draftYoutubeField('title')}>{aiDrafting === 'title' ? 'Drafting…' : '✦ Draft title'}</button></span><input name="title" placeholder="Give this post a name" defaultValue={editingPost?.title ?? copySourcePost?.title ?? ''} maxLength={180} autoFocus required /><small>YouTube allows up to 100 characters and rejects &lt; and &gt;.</small></label>
-          <label><span className="composer-label-row"><span>Description</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void draftYoutubeField('description')}>{aiDrafting === 'description' ? 'Drafting…' : '✦ Draft description'}</button></span><textarea name="caption" placeholder="Write the description for this channel" defaultValue={editingPost?.caption ?? copySourcePost?.caption ?? ''} rows={3} /><small>YouTube descriptions allow up to 5,000 UTF-8 bytes and reject &lt; and &gt;.</small></label>
-          <label>Fallback platform (when no profile is selected)<select name="platform" value={composerPlatform} onChange={(event) => setComposerPlatform(event.target.value as SocialPlatform)}><option>YouTube</option><option>Instagram</option><option>Facebook</option><option>TikTok</option></select></label>
+        <form className="composer-modal post-composer" ref={postForm} onSubmit={savePostForm}>
+          <div className="modal-head composer-wide"><div><div className="section-kicker">{editingPost ? 'EDIT CONTENT' : copySourcePost ? 'NEW PLATFORM VERSION' : 'NEW CONTENT'}</div><h2>{editingPost ? 'Update your post' : copySourcePost ? 'Adapt this post' : 'Prepare a post'}</h2></div><button type="button" className="close-button" onClick={() => { setShowComposer(false); setEditingPost(null); setCopySourcePost(null) }} aria-label="Close">×</button></div>
+          {copySourcePost && <div className="modal-note composer-wide">This makes a separate draft from “{copySourcePost.title}.” The original post stays unchanged. Choose the new platform, update its account profiles and caption, then set its schedule.</div>}
+          <div className="composer-main-grid">
+            <div className="composer-copy-column">
+              <label><span className="composer-label-row"><span>Video summary</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void analyzeSelectedVideo()}>{aiDrafting === 'video' ? 'Analyzing video…' : '✦ Analyze video & draft all'}</button></span><textarea name="aiBrief" placeholder="Choose a video and let AI draft a summary, or enter the key details yourself." rows={4} /><small>Choose a video first: AI sends three sampled frames (images only) to Cloudflare AI to draft the summary, title, and description. Video audio is not analyzed. Cloudflare AI usage limits and charges may apply. Review every draft before saving.</small></label>
+              <label><span className="composer-label-row"><span>Post title</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void draftYoutubeField('title')}>{aiDrafting === 'title' ? 'Drafting…' : '✦ Draft title'}</button></span><input name="title" placeholder="Give this post a name" defaultValue={editingPost?.title ?? copySourcePost?.title ?? ''} maxLength={180} autoFocus required /><small>YouTube allows up to 100 characters and rejects &lt; and &gt;.</small></label>
+              <label><span className="composer-label-row"><span>Description</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void draftYoutubeField('description')}>{aiDrafting === 'description' ? 'Drafting…' : '✦ Draft description'}</button></span><textarea name="caption" placeholder="Write the description for this channel" defaultValue={editingPost?.caption ?? copySourcePost?.caption ?? ''} rows={5} /><small>YouTube descriptions allow up to 5,000 UTF-8 bytes and reject &lt; and &gt;.</small></label>
+            </div>
+            <div className="composer-settings-column">
+              <label>Fallback platform (when no profile is selected)<select name="platform" value={composerPlatform} onChange={(event) => setComposerPlatform(event.target.value as SocialPlatform)}><option>YouTube</option><option>Instagram</option><option>Facebook</option><option>TikTok</option></select></label>
           <label>Post to account profiles (optional)<span className="account-choices">{accounts.map((account) => <span className="account-choice" key={account.id}><input type="checkbox" name="targetAccountIds" value={account.id} defaultChecked={(editingPost?.targetAccountIds ?? (editingPost?.accountId ? [editingPost.accountId] : [])).includes(account.id)} /><span><strong>{account.displayName}</strong><small>{account.platform} · {account.status}</small></span></span>)}{accounts.length === 0 && <span className="account-choice-empty">No account profiles yet. Add profiles under Accounts, or keep this as a calendar-only plan.</span>}</span><small>Choose several connected profiles to send the same video to multiple platforms. In hosted mode, the worker handles uploads at the scheduled time even when your computer is off. The source video stays until all selected destinations accept it.</small></label>
           <label>Video<select name="videoId" defaultValue={editingPost?.videoId ?? copySourcePost?.videoId ?? ''}><option value="">Choose a video or save as draft</option>{files.map((file) => <option value={file.id} key={file.id}>{file.name}</option>)}</select></label>
           <label>Plan date and time (optional)<input name="scheduledAt" type="datetime-local" defaultValue={localInputDateTime(editingPost?.scheduledAt ?? null)} /><small>Uses this device timezone: {Intl.DateTimeFormat().resolvedOptions().timeZone}. A reused post starts as a draft without a publish time.</small></label>
           {cloudMode && !cloudYoutubeConnectionAvailable ? <div className="auto-publish-toggle cloud-publish-note"><span><strong>Cloud publishing is not configured</strong><small>Connect supported accounts and configure the hosted worker first. Your plan will still sync across devices.</small></span></div> : <label className="auto-publish-toggle"><input type="checkbox" name="autoPublish" defaultChecked={editingPost?.autoPublish === true} /><span><strong>Automatically publish to selected connected accounts</strong><small>{cloudMode ? 'The hosted worker sends each selected destination at the scheduled time while your computer can be off.' : 'On this computer, automatic publishing currently supports YouTube only.'}</small></span></label>}
           <div className="modal-note">Meta requires a connected Facebook Page, professional Instagram account, or Threads profile. Each video must meet that platform’s video requirements.</div>
-          <button className="primary-button modal-submit" type="submit">{editingPost ? 'Save changes' : 'Save post'} <span>→</span></button>
+            </div>
+          </div>
+          <button className="primary-button modal-submit composer-wide" type="submit">{editingPost ? 'Save changes' : 'Save post'} <span>→</span></button>
         </form>
       </div>}
       {previewVideo && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewVideo(null) }}><div className="preview-modal" role="dialog" aria-modal="true" aria-label={`Video preview: ${previewVideo.video.name}`}><div className="preview-head"><strong>{previewVideo.video.name}</strong><button type="button" className="close-button" onClick={() => setPreviewVideo(null)} aria-label="Close preview">×</button></div><video className="preview-player" src={previewVideo.url} controls playsInline preload="metadata">Your browser can’t play this video format.</video><p>{(previewVideo.video.size / (1024 * 1024)).toFixed(1)} MB · {cloudMode ? 'stored in your private workspace' : 'stored on this device'}</p></div></div>}
