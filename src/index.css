@@ -1,0 +1,5 @@
+html { min-width: 360px; min-height: 100%; background: #f7f8f5; }
+body { min-width: 360px; min-height: 100vh; margin: 0; }
+#root { min-height: 100vh; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #8ba782; outline-offset: 2px; }
+::selection { color: #31442e; background: #dcead6; }

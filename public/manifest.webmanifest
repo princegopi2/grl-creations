@@ -1,0 +1,17 @@
+{
+  "name": "GRL Creations",
+  "short_name": "GRL Creations",
+  "id": "/",
+  "description": "Organize videos and plan social posts.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f8f5",
+  "theme_color": "#f7f8f5",
+  "icons": [
+    { "src": "/grl-creations-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icons/grl-creations-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/grl-creations-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/grl-creations-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
