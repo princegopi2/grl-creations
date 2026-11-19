@@ -5,6 +5,7 @@ import type { AccountRecord, DeliveryRecord, GenerationDraft, PostRecord, Social
 const bucket = 'dayframe-media'
 const allowedVideoTypes = new Set(['video/mp4', 'video/quicktime', 'video/webm', 'video/x-m4v'])
 const hardCloudVideoLimit = 2 * 1024 * 1024 * 1024
+export const cloudStorageQuotaBytes = 1024 * 1024 * 1024
 const configuredCloudVideoLimit = Number(import.meta.env.VITE_CLOUD_MAX_VIDEO_BYTES)
 const workerApiUrl = import.meta.env.VITE_WORKER_API_URL?.trim().replace(/\/+$/, '') ?? ''
 const maxCloudVideoBytes = Number.isSafeInteger(configuredCloudVideoLimit) && configuredCloudVideoLimit > 0
@@ -26,6 +27,29 @@ function fail(error: { message: string } | null, context: string): void {
 function requireData<T>(data: T | null, context: string): T {
   if (data === null) throw new Error(`${context}: the service returned no data.`)
   return data
+}
+
+async function postWorkerJson(url: string, workspaceId: string, accessToken: string, input: Record<string, unknown>, context: string): Promise<Record<string, unknown>> {
+  let response: Response
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId, ...input }),
+    })
+  } catch {
+    throw new Error(`${context} could not reach the GRL Creations worker. Check your connection and that the hosted worker is deployed, then try again.`)
+  }
+  const result = await response.json().catch(() => ({})) as Record<string, unknown>
+  if (!response.ok) {
+    const detail = typeof result.error === 'string' ? result.error : ''
+    if (response.status === 401) throw new Error('Your GRL Creations sign-in expired. Sign in again and retry.')
+    if (response.status === 403) throw new Error(`${context} is not allowed from this website address. Ask the site administrator to add this origin to the worker.`)
+    if (response.status === 413) throw new Error('The analysis request was too large. Try a shorter video with smaller frames.')
+    if (response.status === 503) throw new Error('Cloudflare AI is not enabled for this worker yet. Ask the site administrator to configure the AI binding.')
+    throw new Error(detail || `${context} could not finish (${response.status}). Check the worker logs and try again shortly.`)
+  }
+  return result
 }
 
 type CloudVideoStream = Pick<ReadableStreamDefaultReader<Uint8Array>, 'read' | 'cancel'>
@@ -58,6 +82,8 @@ async function saveCloudVideoStream(video: Pick<VideoRecord, 'id' | 'name' | 'mi
   const { supabase: client, workspaceId } = requireCloudIdentity()
   if (!allowedVideoTypes.has(video.mimeType)) throw new Error('Use an MP4, MOV, WebM, or M4V video file.')
   if (!video.size || video.size > maxCloudVideoBytes) throw new Error(`This cloud setup accepts videos up to ${cloudVideoLimitLabel()}. Check the storage plan and VITE_CLOUD_MAX_VIDEO_BYTES setting before trying a larger file.`)
+  const usage = await cloudStore.getCloudStorageUsage()
+  if (usage.usedBytes + video.size > usage.quotaBytes) throw new Error(`Your cloud storage quota is 1 GB of video per account (about ${(usage.usedBytes / 1024 / 1024).toFixed(0)} MB already used). Remove a video before uploading this one.`)
   const accessToken = await getStorageAccessToken(client, 'Could not read your secure session', true)
   const suffix = video.name.match(/\.([a-zA-Z0-9]{1,10})$/)?.[1]?.toLowerCase() || 'mp4'
   const objectKey = `${workspaceId}/${video.id}.${suffix}`
@@ -218,6 +244,8 @@ export const cloudStore = {
     const { supabase: client, workspaceId } = requireCloudIdentity()
     if (!allowedVideoTypes.has(file.type)) throw new Error('Use an MP4, MOV, WebM, or M4V video file.')
     if (!file.size || file.size > maxCloudVideoBytes) throw new Error(`This cloud setup accepts videos up to ${cloudVideoLimitLabel()}. Check the storage plan and VITE_CLOUD_MAX_VIDEO_BYTES setting before trying a larger file.`)
+    const usage = await cloudStore.getCloudStorageUsage()
+    if (usage.usedBytes + file.size > usage.quotaBytes) throw new Error(`Your cloud storage quota is 1 GB of video per account (about ${(usage.usedBytes / 1024 / 1024).toFixed(0)} MB already used). Remove a video before uploading this one.`)
     await getStorageAccessToken(client, 'Could not read your secure session', true)
     const suffix = file.name.match(/\.([a-zA-Z0-9]{1,10})$/)?.[1]?.toLowerCase() || 'mp4'
     const objectKey = `${workspaceId}/${id}.${suffix}`
@@ -240,6 +268,27 @@ export const cloudStore = {
 
   async saveVideoStream(video: Pick<VideoRecord, 'id' | 'name' | 'mimeType' | 'size'>, reader: CloudVideoStream, onProgress?: (loaded: number, total: number) => void): Promise<VideoRecord> {
     return saveCloudVideoStream(video, reader, onProgress)
+  },
+
+  async renameVideo(id: string, name: string): Promise<VideoRecord> {
+    const { supabase: client, workspaceId } = requireCloudIdentity()
+    const trimmed = name.trim()
+    if (!trimmed || trimmed.length > 240) throw new Error('Choose a video name between 1 and 240 characters.')
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) throw new Error('Video names cannot contain control characters.')
+    const { data, error } = await client.from('videos').update({ name: trimmed }).eq('workspace_id', workspaceId).eq('id', id).select('id,name,mime_type,size_bytes,created_at').single()
+    fail(error, 'Could not rename this video')
+    const row = requireData(data, 'Could not rename this video')
+    return { id: row.id, name: row.name, mimeType: row.mime_type, size: Number(row.size_bytes), addedAt: row.created_at }
+  },
+
+  async getCloudStorageUsage(): Promise<{ usedBytes: number; workspaceBytes: number; quotaBytes: number; serverEnforced: boolean }> {
+    const { supabase: client, workspaceId } = requireCloudIdentity()
+    const { data: rows, error } = await client.from('videos').select('size_bytes').eq('workspace_id', workspaceId).eq('status', 'ready')
+    fail(error, 'Could not read your cloud storage usage')
+    const workspaceBytes = (rows ?? []).reduce((sum, row) => sum + Number(row.size_bytes), 0)
+    const { data, error: usageError } = await client.rpc('video_storage_usage')
+    if (usageError) return { usedBytes: workspaceBytes, workspaceBytes, quotaBytes: cloudStorageQuotaBytes, serverEnforced: false }
+    return { usedBytes: Number(data ?? workspaceBytes), workspaceBytes, quotaBytes: cloudStorageQuotaBytes, serverEnforced: true }
   },
 
   async getPosts(): Promise<PostRecord[]> {
@@ -347,30 +396,13 @@ export const cloudStore = {
     return { authUrl: result.authUrl }
   },
   async generateYoutubeCopy(input: { field: 'title' | 'description'; brief: string; videoName?: string }): Promise<string> {
-    if (!workerApiUrl) throw new Error('AI writing is not configured for this hosted workspace yet.')
+    if (!workerApiUrl) throw new Error('AI writing needs the hosted worker. Ask the site administrator to set VITE_WORKER_API_URL and redeploy the website.')
     const { supabase: client, workspaceId } = requireCloudIdentity()
     const accessToken = await getStorageAccessToken(client, 'Could not read your secure session')
-    const response = await fetch(`${workerApiUrl}/ai/youtube-copy`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspaceId, ...input }),
-    })
-    const result = await response.json().catch(() => ({})) as { value?: string; error?: string }
-    if (!response.ok || !result.value) throw new Error(result.error || `AI writing could not finish (${response.status}).`)
+    const response = await postWorkerJson(`${workerApiUrl}/ai/youtube-copy`, workspaceId, accessToken, { ...input }, 'AI writing')
+    const result = response as { value?: string }
+    if (!result.value) throw new Error('Cloudflare AI did not return draft text. Add a little more detail to your summary and try again.')
     return result.value
-  },
-  async analyzeYoutubeVideo(input: { videoName: string; frames: string[] }): Promise<{ summary: string; title: string; description: string }> {
-    if (!workerApiUrl) throw new Error('Video analysis is not configured for this hosted workspace yet.')
-    const { supabase: client, workspaceId } = requireCloudIdentity()
-    const accessToken = await getStorageAccessToken(client, 'Could not read your secure session')
-    const response = await fetch(`${workerApiUrl}/ai/video-summary`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspaceId, ...input }),
-    })
-    const result = await response.json().catch(() => ({})) as { summary?: string; title?: string; description?: string; error?: string }
-    if (!response.ok || !result.summary || !result.title || !result.description) throw new Error(result.error || `Video analysis could not finish (${response.status}).`)
-    return { summary: result.summary, title: result.title, description: result.description }
   },
   async scheduleYoutubeDelivery(): Promise<never> { throw new Error('Cloud scheduled publishing is not active until the hosted worker is deployed.') },
   async refreshYoutubeDelivery(): Promise<never> { throw new Error('Cloud delivery status is not available until the hosted publishing worker is deployed.') },

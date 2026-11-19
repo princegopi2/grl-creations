@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { localStore, type AccountRecord, type LocalStorageInfo, type PostRecord, type SocialPlatform, type VideoRecord } from './local-store'
 import CloudGate from './CloudGate'
 import { cloudConfigured, supabase } from './cloud-client'
-import { cloudStore, cloudVideoLimitLabel, cloudYoutubeConnectionAvailable, cloudMetaConnectionAvailable } from './cloud-store'
+import { cloudStore, cloudVideoLimitLabel, cloudStorageQuotaBytes, cloudYoutubeConnectionAvailable, cloudMetaConnectionAvailable } from './cloud-store'
 import CloudLibraryImport from './CloudLibraryImport'
 import GenerationStudio from './GenerationStudio'
 import './App.css'
@@ -12,46 +12,6 @@ import './media-preview.css'
 type View = 'Overview' | 'Calendar' | 'Video library' | 'AI Studio' | 'Accounts' | 'Settings'
 type VideoPreview = { video: VideoRecord; url: string }
 
-async function extractVideoFrames(url: string): Promise<string[]> {
-  const video = document.createElement('video')
-  video.crossOrigin = 'anonymous'
-  video.muted = true
-  video.playsInline = true
-  video.preload = 'auto'
-  video.src = url
-  const waitFor = (eventName: 'loadedmetadata' | 'seeked') => new Promise<void>((resolve, reject) => {
-    const onError = () => { cleanup(); reject(new Error('The selected video could not be read in this browser. Try an MP4 or MOV video.')) }
-    const onEvent = () => { cleanup(); resolve() }
-    const cleanup = () => { video.removeEventListener(eventName, onEvent); video.removeEventListener('error', onError) }
-    video.addEventListener(eventName, onEvent, { once: true })
-    video.addEventListener('error', onError, { once: true })
-  })
-  try {
-    const metadata = waitFor('loadedmetadata')
-    video.load()
-    await metadata
-    if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error('This video has no readable duration.')
-    const canvas = document.createElement('canvas')
-    const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight))
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error('This browser could not prepare video frames for analysis.')
-    const frames: string[] = []
-    for (const fraction of [0.12, 0.5, 0.88]) {
-      const seeked = waitFor('seeked')
-      video.currentTime = Math.min(video.duration - 0.05, Math.max(0, video.duration * fraction))
-      await seeked
-      context.drawImage(video, 0, 0, canvas.width, canvas.height)
-      frames.push(canvas.toDataURL('image/jpeg', 0.55))
-    }
-    return frames
-  } finally {
-    video.pause()
-    video.removeAttribute('src')
-    video.load()
-  }
-}
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> }
 
 const navItems: { label: View; icon: string }[] = [
@@ -109,8 +69,11 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
   const [accounts, setAccounts] = useState<AccountRecord[]>([])
   const [accountPlatformToAdd, setAccountPlatformToAdd] = useState<SocialPlatform | null>(null)
   const [uploadProgress, setUploadProgress] = useState<{ name: string; loaded: number; total: number; index: number; count: number } | null>(null)
+  const [cloudUsage, setCloudUsage] = useState<Awaited<ReturnType<typeof cloudStore.getCloudStorageUsage>> | null>(null)
+  const [renamingVideo, setRenamingVideo] = useState<VideoRecord | null>(null)
+  const [renameValue, setRenameValue] = useState('')
   const [showComposer, setShowComposer] = useState(false)
-  const [aiDrafting, setAiDrafting] = useState<'video' | 'title' | 'description' | null>(null)
+  const [aiDrafting, setAiDrafting] = useState<'title' | 'description' | null>(null)
   const [infoPanel, setInfoPanel] = useState<'help' | 'roadmap' | null>(null)
   const [editingPost, setEditingPost] = useState<PostRecord | null>(null)
   const [copySourcePost, setCopySourcePost] = useState<PostRecord | null>(null)
@@ -179,11 +142,12 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
       if (oauthResult) notify(oauthResult === 'connected' ? 'YouTube channel connected.' : 'YouTube connection did not finish. Check the setup and try again.')
       else notify(metaResult === 'connected' ? 'Meta account connected.' : 'Meta connection did not finish. Confirm the profile name matches the Page or professional Instagram username, then try again.')
     }
-    Promise.all([store.getVideos(), store.getPosts(), store.getAccounts()])
-      .then(([savedVideos, savedPosts, savedAccounts]) => {
+    Promise.all([store.getVideos(), store.getPosts(), store.getAccounts(), cloudMode ? cloudStore.getCloudStorageUsage() : Promise.resolve(null)])
+      .then(([savedVideos, savedPosts, savedAccounts, usage]) => {
         setFiles(savedVideos.sort((a, b) => b.addedAt.localeCompare(a.addedAt)))
         setPosts(savedPosts.sort((a, b) => (a.scheduledAt ?? a.createdAt).localeCompare(b.scheduledAt ?? b.createdAt)))
         setAccounts(savedAccounts)
+        setCloudUsage(usage)
       })
       .catch((error: unknown) => notify(error instanceof Error ? error.message : 'Could not load GRL Creations data.'))
       .finally(() => setLoading(false))
@@ -261,6 +225,7 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
       }
     }
     setUploadProgress(null)
+    if (cloudMode) void cloudStore.getCloudStorageUsage().then(setCloudUsage).catch(() => undefined)
     if (saved.length) {
       setFiles((current) => [...saved, ...current])
       setView('Video library')
@@ -442,36 +407,6 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
     }
   }
 
-  async function analyzeSelectedVideo() {
-    const form = postForm.current
-    if (!form) return
-    const videoId = String(new FormData(form).get('videoId') || '')
-    const video = files.find((file) => file.id === videoId)
-    if (!video) {
-      notify('Choose a video first, then AI can analyze it and draft the post details.')
-      return
-    }
-    setAiDrafting('video')
-    try {
-      const url = await store.getVideoUrl(video)
-      const frames = await extractVideoFrames(url)
-      const draft = await cloudStore.analyzeYoutubeVideo({ videoName: video.name, frames })
-      const values: Record<string, string> = { aiBrief: draft.summary, title: draft.title, caption: draft.description }
-      for (const [name, value] of Object.entries(values)) {
-        const target = form.elements.namedItem(name)
-        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-          target.value = value
-          target.dispatchEvent(new Event('input', { bubbles: true }))
-        }
-      }
-      notify('Video summary, title, and description drafted. Review them before saving.')
-    } catch (error) {
-      notify(error instanceof Error ? error.message : 'Could not analyze this video. Try an MP4 or MOV video and try again.')
-    } finally {
-      setAiDrafting(null)
-    }
-  }
-
   async function scheduleYoutube(post: PostRecord, deliveryId: string, accountName: string) {
     const when = post.scheduledAt ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(post.scheduledAt)) : 'the selected time'
     if (!window.confirm(`Upload “${post.title}” to ${accountName} now? YouTube will keep it private until ${when}, then publish it automatically.`)) return
@@ -542,6 +477,31 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
     }
   }
 
+  function openRenameVideo(video: VideoRecord) {
+    setRenamingVideo(video)
+    const match = video.name.match(/(\.[a-zA-Z0-9]{1,10})$/)
+    setRenameValue(match ? video.name.slice(0, -match[1].length) : video.name)
+  }
+
+  async function renameSelectedVideo() {
+    const video = renamingVideo
+    if (!video) return
+    const trimmed = renameValue.trim()
+    if (!trimmed) { notify('Enter a name for this video.'); return }
+    if (trimmed.length > 240) { notify('Video names can be at most 240 characters.'); return }
+    if (/[\u0000-\u001f\u007f<>]/.test(trimmed)) { notify('Video names cannot contain control characters or angle brackets.'); return }
+    const match = video.name.match(/(\.[a-zA-Z0-9]{1,10})$/)
+    const finalName = match && !trimmed.toLowerCase().endsWith(match[1].toLowerCase()) ? `${trimmed}${match[1]}` : trimmed
+    try {
+      const updated = await store.renameVideo(video.id, finalName)
+      setFiles((current) => current.map((item) => item.id === video.id ? updated : item))
+      setRenamingVideo(null)
+      notify('Video renamed. Its saved file and post plans were left unchanged.')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'The video could not be renamed.')
+    }
+  }
+
   async function removeVideo(video: VideoRecord) {
     const linked = posts.filter((post) => post.videoId === video.id)
     if (linked.some(hasOutstandingDelivery)) {
@@ -556,7 +516,8 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
       await store.deleteVideo(video.id)
       setFiles((current) => current.filter((item) => item.id !== video.id))
       setPosts(await store.getPosts())
-      notify('Video removed from the local library.')
+      if (cloudMode) void cloudStore.getCloudStorageUsage().then(setCloudUsage).catch(() => undefined)
+      notify(cloudMode ? 'Video removed from your cloud library.' : 'Video removed from the local library.')
     } catch (error) {
       notify(error instanceof Error ? error.message : 'The video could not be removed.')
     }
@@ -630,10 +591,11 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
           {view === 'Video library' && <section className="subpage">
             <div className="welcome-row"><div><div className="eyebrow">YOUR CREATIVE SHELF</div><h1>Video library</h1><p className="page-subtitle">Keep finished videos ready for the right moment.</p></div><button className="primary-button" onClick={() => fileInput.current?.click()}><span>＋</span> Add videos</button></div>
             <div className="library-note"><span>ⓘ</span><p>{cloudMode ? 'Videos are stored in your private workspace. After every selected account confirms it accepted the upload or schedule, GRL Creations removes the source video from this library and cloud storage. Unfinished or unsupported deliveries keep the video here.' : 'Videos are stored by the GRL Creations service on this computer. They are not in cloud storage yet, so this library will not sync to your phone or another computer.'}</p></div>
-            <div className="upload-zone" onClick={() => fileInput.current?.click()} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(event.dataTransfer.files) }}><span className="upload-icon">↑</span><strong>Drop your videos here</strong><p>or <span>browse files</span> on your device</p><small>{cloudMode ? `MP4 or MOV recommended · up to ${cloudVideoLimitLabel()} per video; cloud storage limits and charges may apply` : 'MP4 or MOV recommended · local service accepts up to 2 GB per video; free drive space applies'}</small></div>
+            <div className="upload-zone" onClick={() => fileInput.current?.click()} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(event.dataTransfer.files) }}><span className="upload-icon">↑</span><strong>Drop your videos here</strong><p>or <span>browse files</span> on your device</p><small>{cloudMode ? `MP4 or MOV recommended · up to ${cloudVideoLimitLabel()} per video · 1 GB total stored video per account` : 'MP4 or MOV recommended · local service accepts up to 2 GB per video; free drive space applies'}</small></div>
             {uploadProgress && <div className="upload-progress" role="status" aria-live="polite"><div><strong>Saving {uploadProgress.name}</strong><span>{uploadProgress.index} of {uploadProgress.count} · {uploadProgress.total > 0 ? Math.round(uploadProgress.loaded / uploadProgress.total * 100) : 0}%</span></div><progress value={uploadProgress.loaded} max={uploadProgress.total || 1} aria-label={`Uploading ${uploadProgress.name}`} /></div>}
+            {cloudMode && cloudUsage && <div className="storage-usage" role="status"><div><strong>Cloud video storage</strong><span>{formatBytes(cloudUsage.usedBytes)} of 1 GB used{cloudUsage.serverEnforced ? '' : ' in this workspace'}</span></div><progress value={Math.min(cloudUsage.usedBytes, cloudUsage.quotaBytes)} max={cloudUsage.quotaBytes || cloudStorageQuotaBytes} aria-label="Cloud video storage used" /></div>}
             <div className="library-header"><div><h2>Your videos</h2><span>{filteredFiles.length} shown · {files.length} total</span></div>{files.length > 0 && <label className="library-search"><span aria-hidden="true">⌕</span><input type="search" aria-label="Search videos by filename" placeholder="Find a video…" value={videoSearch} onChange={(event) => setVideoSearch(event.target.value)} />{videoSearch && <button type="button" onClick={() => setVideoSearch('')} aria-label="Clear video search">×</button>}</label>}</div>
-            {filteredFiles.length > 0 ? <div className="file-list">{filteredFiles.map((file) => <div className="file-row" key={file.id}><button className="file-thumb" onClick={() => void openVideoPreview(file)} aria-label={`Preview ${file.name}`}>▶</button><span className="file-details"><strong>{file.name}</strong><small>{(file.size / (1024 * 1024)).toFixed(1)} MB · Added {new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(file.addedAt))}</small></span><button className="post-action" onClick={() => void openVideoPreview(file)}>Preview</button><button className="row-menu" onClick={() => void removeVideo(file)} aria-label={`Remove ${file.name}`}>Remove</button></div>)}</div> : files.length > 0 ? <div className="library-empty"><strong>No videos match that search</strong><p>Try a different filename or clear the search.</p><button className="secondary-button" onClick={() => setVideoSearch('')}>Clear search</button></div> : <div className="library-empty"><div className="empty-stack">▧</div><strong>Your library is waiting for its first video</strong><p>Add a finished video to begin organizing content for your channels.</p></div>}
+            {filteredFiles.length > 0 ? <div className="file-list">{filteredFiles.map((file) => <div className="file-row" key={file.id}><button className="file-thumb" onClick={() => void openVideoPreview(file)} aria-label={`Preview ${file.name}`}>▶</button><span className="file-details"><strong>{file.name}</strong><small>{(file.size / (1024 * 1024)).toFixed(1)} MB · Added {new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(file.addedAt))}</small></span><button className="post-action" onClick={() => void openVideoPreview(file)}>Preview</button><button className="post-action" onClick={() => openRenameVideo(file)} aria-label={`Rename ${file.name}`}>Rename</button><button className="row-menu" onClick={() => void removeVideo(file)} aria-label={`Remove ${file.name}`}>Remove</button></div>)}</div> : files.length > 0 ? <div className="library-empty"><strong>No videos match that search</strong><p>Try a different filename or clear the search.</p><button className="secondary-button" onClick={() => setVideoSearch('')}>Clear search</button></div> : <div className="library-empty"><div className="empty-stack">▧</div><strong>Your library is waiting for its first video</strong><p>Add a finished video to begin organizing content for your channels.</p></div>}
           </section>}
 
           {view === 'AI Studio' && <GenerationStudio store={store} onOpenLibrary={() => setView('Video library')} />}
@@ -725,7 +687,7 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
           {copySourcePost && <div className="modal-note composer-wide">This makes a separate draft from “{copySourcePost.title}.” The original post stays unchanged. Choose the new platform, update its account profiles and caption, then set its schedule.</div>}
           <div className="composer-main-grid">
             <div className="composer-copy-column">
-              <label><span className="composer-label-row"><span>Video summary</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void analyzeSelectedVideo()}>{aiDrafting === 'video' ? 'Analyzing video…' : '✦ Analyze video & draft all'}</button></span><textarea name="aiBrief" placeholder="Choose a video and let AI draft a summary, or enter the key details yourself." rows={4} /><small>Choose a video first: AI sends three sampled frames (images only) to Cloudflare AI to draft the summary, title, and description. Video audio is not analyzed. Cloudflare AI usage limits and charges may apply. Review every draft before saving.</small></label>
+              <label>Video summary<textarea name="aiBrief" placeholder="What happens in the video? Add the topic, key message, or details you want included." rows={4} /><small>Enter what happens in the video yourself. The title and description buttons below use this summary only when you click them; nothing is generated automatically. Cloudflare AI usage limits and charges may apply.</small></label>
               <label><span className="composer-label-row"><span>Post title</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void draftYoutubeField('title')}>{aiDrafting === 'title' ? 'Drafting…' : '✦ Draft title'}</button></span><input name="title" placeholder="Give this post a name" defaultValue={editingPost?.title ?? copySourcePost?.title ?? ''} maxLength={180} autoFocus required /><small>YouTube allows up to 100 characters and rejects &lt; and &gt;.</small></label>
               <label><span className="composer-label-row"><span>Description</span><button type="button" className="ai-draft-button" disabled={!cloudMode || aiDrafting !== null} onClick={() => void draftYoutubeField('description')}>{aiDrafting === 'description' ? 'Drafting…' : '✦ Draft description'}</button></span><textarea name="caption" placeholder="Write the description for this channel" defaultValue={editingPost?.caption ?? copySourcePost?.caption ?? ''} rows={5} /><small>YouTube descriptions allow up to 5,000 UTF-8 bytes and reject &lt; and &gt;.</small></label>
             </div>
@@ -739,6 +701,13 @@ function StudioApp({ store, cloudMode = false, cloudWorkspaceName, userEmail = '
             </div>
           </div>
           <button className="primary-button modal-submit composer-wide" type="submit">{editingPost ? 'Save changes' : 'Save post'} <span>→</span></button>
+        </form>
+      </div>}
+      {renamingVideo && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setRenamingVideo(null) }}>
+        <form className="composer-modal help-modal" role="dialog" aria-modal="true" aria-label={`Rename ${renamingVideo.name}`} onSubmit={(event) => { event.preventDefault(); void renameSelectedVideo() }}>
+          <div className="modal-head"><div><div className="section-kicker">VIDEO LIBRARY</div><h2>Rename video</h2></div><button type="button" className="close-button" onClick={() => setRenamingVideo(null)} aria-label="Close">×</button></div>
+          <label>Display name<input value={renameValue} onChange={(event) => setRenameValue(event.target.value)} maxLength={233} autoFocus required /><small>The .{renamingVideo.name.match(/\.[a-zA-Z0-9]{1,10}$/)?.[1] ?? 'mp4'} extension is restored automatically. The stored file, its object key, and posts using this video are unchanged.</small></label>
+          <div className="help-actions"><button type="button" className="secondary-button" onClick={() => setRenamingVideo(null)}>Cancel</button><button className="primary-button" type="submit">Save name</button></div>
         </form>
       </div>}
       {previewVideo && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewVideo(null) }}><div className="preview-modal" role="dialog" aria-modal="true" aria-label={`Video preview: ${previewVideo.video.name}`}><div className="preview-head"><strong>{previewVideo.video.name}</strong><button type="button" className="close-button" onClick={() => setPreviewVideo(null)} aria-label="Close preview">×</button></div><video className="preview-player" src={previewVideo.url} controls playsInline preload="metadata">Your browser can’t play this video format.</video><p>{(previewVideo.video.size / (1024 * 1024)).toFixed(1)} MB · {cloudMode ? 'stored in your private workspace' : 'stored on this device'}</p></div></div>}

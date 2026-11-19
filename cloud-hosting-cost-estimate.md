@@ -4,7 +4,7 @@
 
 ## Pilot storage policy
 
-- Treat the user's proposal as a **100 MB total active video-storage quota per account** (not 100 MB forever), with a 50 MB maximum per video while using Supabase Free. For 10 pilot users, the worst-case retained source media is about 1 GB, using the full free storage quota; do not add 10 users before monitoring and load-checking storage.
+- Treat the account quota as **1 GB total stored video per user**, with a separate 50 MB maximum per video while using Supabase Free. Supabase Free provides about 1 GB of project storage in total, so one user at the full quota can consume the whole project. Do not add more pilot users before upgrading storage or monitoring actual usage.
 - Delete a source video object after every selected platform confirms that its upload or provider-side schedule was accepted. Keep only the small delivery record needed to show status and prevent duplicate posts.
 - Automatically expire delivery records and any unposted source video after 7 days. Limit scheduled dates to that retention window; show the user a warning before a failed upload expires. If a platform upload is partial/uncertain, retain it only until expiry and never blindly retry an uncertain upload.
 - Store media in Supabase's private bucket with server-enforced per-user quotas. Do not use the website host's disk for videos. If the 50 MB per-file or 1 GB total limit becomes restrictive, move the storage adapter to R2 later. The seven-day rule is useful for privacy and cost, but it does not replace backups for database records or a visible cleanup status.

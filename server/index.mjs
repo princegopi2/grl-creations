@@ -870,6 +870,20 @@ const server = createServer(async (request, response) => {
       const [, id, content] = videoMatch
       const row = db.prepare('SELECT id, name, mime_type, size_bytes, added_at, disk_name FROM videos WHERE id = ?').get(id)
       if (!row) return json(response, 404, { error: 'Video not found.' })
+      if (!content && request.method === 'PATCH') {
+        const input = await readJson(request)
+        const requested = typeof input?.name === 'string' ? input.name.trim() : ''
+        if (!requested || requested.length > 240) return json(response, 400, { error: 'Choose a video name between 1 and 240 characters.' })
+        if (/[\u0000-\u001f\u007f]/.test(requested)) return json(response, 400, { error: 'Video names cannot contain control characters.' })
+        const originalExtension = path.extname(row.name).toLowerCase()
+        const incomingExtension = path.extname(requested).toLowerCase()
+        let finalName = requested
+        if (originalExtension && !incomingExtension) finalName = `${requested}${originalExtension}`
+        else if (originalExtension && incomingExtension && incomingExtension !== originalExtension) return json(response, 400, { error: `Keep the original ${originalExtension} extension when renaming this video.` })
+        if (finalName.length > 240) return json(response, 400, { error: 'That name is too long once the file extension is restored.' })
+        db.prepare('UPDATE videos SET name = ? WHERE id = ?').run(finalName, id)
+        return json(response, 200, videoDto({ ...row, name: finalName }))
+      }
       if (content && request.method === 'GET') {
         const filePath = path.join(videoRoot, row.disk_name)
         if (!existsSync(filePath)) return json(response, 404, { error: 'Video file is missing from local storage.' })

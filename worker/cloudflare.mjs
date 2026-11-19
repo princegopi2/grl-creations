@@ -170,6 +170,28 @@ async function startYoutubeOAuth(request, env, origin) {
   return json({ authUrl: authUrl.toString() }, 200, origin)
 }
 
+function sanitizeDbDetail(value) {
+  let text = String(value ?? '').slice(0, 300)
+  text = text.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '[uuid]')
+  text = text.replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, '[email]')
+  text = text.replace(/https?:\/\/\S+/gi, '[url]')
+  text = text.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, '[ip]')
+  text = text.replace(/"[^"]*"/g, (quoted) => /^"[a-z_][a-z0-9_]{0,63}"$/i.test(quoted) ? quoted : '[value]')
+  text = text.replace(/\b[A-Za-z0-9_-]{24,}\b/g, '[token]')
+  return text
+}
+
+function aiCallFailed(error) {
+  const detail = error instanceof Error ? error.message : String(error)
+  console.error('Cloudflare AI call failed:', detail.slice(0, 500))
+  return Object.assign(new Error('Cloudflare AI could not complete this request. Check the Worker logs, then try again shortly.'), { status: 502 })
+}
+
+function aiContent(generated) {
+  const content = generated?.choices?.[0]?.message?.content ?? generated?.response ?? generated?.response_text
+  return typeof content === 'string' ? content.trim() : ''
+}
+
 async function generateYoutubeCopy(request, env, origin) {
   if (!origin) return json({ error: 'This GRL Creations website is not allowed to use AI writing.' }, 403)
   if (!env.AI) return json({ error: 'AI writing is not enabled for this workspace yet.' }, 503, origin)
@@ -187,66 +209,35 @@ async function generateYoutubeCopy(request, env, origin) {
   if (!/^[0-9a-f-]{36}$/i.test(workspaceId) || !field) return json({ error: 'Choose a workspace and a title or description field.' }, 400, origin)
   if (brief.length < 8 || brief.length > 2000) return json({ error: 'Enter a video summary between 8 and 2,000 characters.' }, 400, origin)
   const { data: membership, error: membershipError } = await client.from('workspace_members').select('workspace_id').eq('workspace_id', workspaceId).eq('user_id', identity.user.id).maybeSingle()
-  if (membershipError) throw new Error('Could not verify workspace access.')
+  if (membershipError) {
+    const code = /^[A-Za-z0-9_-]{1,32}$/.test(String(membershipError.code ?? '')) ? String(membershipError.code) : ''
+    console.error('Workspace membership lookup failed:', JSON.stringify({
+      code,
+      message: sanitizeDbDetail(membershipError.message),
+      hint: sanitizeDbDetail(membershipError.hint),
+    }))
+    throw new Error('Could not verify workspace access.')
+  }
   if (!membership) return json({ error: 'You do not have access to this workspace.' }, 403, origin)
 
   const system = field === 'title'
     ? 'Write one accurate, engaging YouTube video title from the creator notes. Do not invent facts, names, results, or promises. Keep it under 95 characters, avoid angle brackets, and return only the title text.'
     : 'Write a clear YouTube description using only the creator notes. Do not invent facts, names, links, results, or promises. Avoid angle brackets and excessive hashtags. Return only the description text.'
   const context = `${videoName ? `Uploaded filename: ${videoName}\n` : ''}Creator notes about the video:\n${brief}`
-  const generated = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
-    messages: [{ role: 'system', content: system }, { role: 'user', content: context }],
-    max_tokens: field === 'title' ? 96 : 700,
-    temperature: 0.45,
-    chat_template_kwargs: { enable_thinking: false },
-  })
-  const value = String(generated?.choices?.[0]?.message?.content ?? generated?.response ?? '').trim().replace(/^['"“”]+|['"“”]+$/g, '')
-  if (!value) return json({ error: 'AI did not return draft text. Try adding more detail to your summary.' }, 502, origin)
+  let generated
+  try {
+    generated = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
+      messages: [{ role: 'system', content: system }, { role: 'user', content: context }],
+      max_tokens: field === 'title' ? 200 : 900,
+      temperature: 0.45,
+      chat_template_kwargs: { enable_thinking: false },
+    })
+  } catch (error) { throw aiCallFailed(error) }
+  const value = aiContent(generated).replace(/^['"“”]+|['"“”]+$/g, '')
+  if (!value) return json({ error: 'Cloudflare AI returned no draft text. Add a little more detail to your summary and try again.' }, 502, origin)
   if (field === 'title' && ([...value].length > 100 || /[<>]/.test(value))) return json({ error: 'AI returned a title outside YouTube’s limits. Add a shorter summary and try again.' }, 502, origin)
   if (field === 'description' && (new TextEncoder().encode(value).length > 5000 || /[<>]/.test(value))) return json({ error: 'AI returned a description outside YouTube’s limits. Try again with fewer details.' }, 502, origin)
   return json({ value }, 200, origin)
-}
-
-async function analyzeYoutubeVideo(request, env, origin) {
-  if (!origin) return json({ error: 'This GRL Creations website is not allowed to use video analysis.' }, 403)
-  if (!env.AI) return json({ error: 'AI video analysis is not enabled for this workspace yet.' }, 503, origin)
-  const accessToken = request.headers.get('Authorization')?.match(/^Bearer\s+(.+)$/i)?.[1]
-  if (!accessToken) return json({ error: 'Sign in to GRL Creations before analyzing a video.' }, 401, origin)
-  const client = service(env)
-  const { data: identity, error: identityError } = await client.auth.getUser(accessToken)
-  if (identityError || !identity.user) return json({ error: 'Your GRL Creations sign-in expired. Sign in again.' }, 401, origin)
-
-  const body = await readJson(request, 1_500_000)
-  const workspaceId = String(body.workspaceId || '')
-  const videoName = String(body.videoName || '').slice(0, 180)
-  const frames = Array.isArray(body.frames) ? body.frames : []
-  if (!/^[0-9a-f-]{36}$/i.test(workspaceId) || frames.length !== 3 || frames.some((frame) => typeof frame !== 'string' || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]{1,320000}$/.test(frame))) {
-    return json({ error: 'Choose a supported video and try analyzing it again.' }, 400, origin)
-  }
-  const { data: membership, error: membershipError } = await client.from('workspace_members').select('workspace_id').eq('workspace_id', workspaceId).eq('user_id', identity.user.id).maybeSingle()
-  if (membershipError) throw new Error('Could not verify workspace access.')
-  if (!membership) return json({ error: 'You do not have access to this workspace.' }, 403, origin)
-
-  const imageParts = frames.map((url) => ({ type: 'image_url', image_url: { url } }))
-  const generated = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
-    messages: [
-      { role: 'system', content: 'You create accurate social video metadata by examining video frames. Return only a JSON object with string keys summary, title, description. The frames are samples from one video in time order. Describe only visible evidence; do not invent dialogue, people names, events, links, claims, or outcomes. The summary should be 1-3 factual sentences. Make a concise engaging YouTube title under 95 characters. Write a useful YouTube description based only on what can be seen, and clearly avoid claiming anything about audio. No markdown fences.' },
-      { role: 'user', content: [{ type: 'text', text: `Analyze these three sampled frames from the uploaded video${videoName ? ` named "${videoName}"` : ''}. Draft its summary, title, and description. The frames are in chronological order.` }, ...imageParts] },
-    ],
-    max_tokens: 700,
-    temperature: 0.25,
-    chat_template_kwargs: { enable_thinking: false },
-  })
-  const raw = String(generated?.choices?.[0]?.message?.content ?? generated?.response ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-  let draft
-  try { draft = JSON.parse(raw) } catch { throw Object.assign(new Error('AI could not format the video drafts. Please try again.'), { status: 502 }) }
-  const summary = [...String(draft?.summary || '').trim()].slice(0, 2000).join('')
-  const title = [...String(draft?.title || '').trim()].slice(0, 100).join('')
-  const description = String(draft?.description || '').trim()
-  if (!summary || !title || !description || /[<>]/.test(title) || /[<>]/.test(description) || new TextEncoder().encode(description).length > 5000) {
-    return json({ error: 'AI returned drafts outside YouTube’s limits. Please try again.' }, 502, origin)
-  }
-  return json({ summary, title, description }, 200, origin)
 }
 
 async function finishYoutubeOAuth(url, env) {
@@ -744,7 +735,7 @@ export default {
     const origin = request.headers.get('Origin') || ''
     const allowed = allowedOrigins(env)
     const corsOrigin = allowed.has(origin) ? origin : ''
-    if (request.method === 'OPTIONS' && ['/oauth/youtube/start', '/oauth/meta/start', '/ai/youtube-copy', '/ai/video-summary'].includes(url.pathname)) return json({}, corsOrigin ? 204 : 403, corsOrigin)
+    if (request.method === 'OPTIONS' && ['/oauth/youtube/start', '/oauth/meta/start', '/ai/youtube-copy'].includes(url.pathname)) return json({}, corsOrigin ? 204 : 403, corsOrigin)
     try {
       if (url.pathname === '/health' && request.method === 'GET') return json({ ok: true, worker: 'grl-creations-youtube' })
       if (!workerEnabled(env) && (url.pathname.startsWith('/oauth/youtube/') || url.pathname.startsWith('/oauth/meta/'))) {
@@ -753,14 +744,14 @@ export default {
       if (url.pathname === '/oauth/youtube/start' && request.method === 'POST') return await startYoutubeOAuth(request, env, corsOrigin)
       if (url.pathname === '/oauth/meta/start' && request.method === 'POST') return await startMetaOAuth(request, env, corsOrigin)
       if (url.pathname === '/ai/youtube-copy' && request.method === 'POST') return await generateYoutubeCopy(request, env, corsOrigin)
-      if (url.pathname === '/ai/video-summary' && request.method === 'POST') return await analyzeYoutubeVideo(request, env, corsOrigin)
       if (url.pathname === '/oauth/youtube/callback' && request.method === 'GET') return await finishYoutubeOAuth(url, env)
       if (url.pathname === '/oauth/meta/callback' && request.method === 'GET') return await finishMetaOAuth(url, env)
       return json({ error: 'Not found.' }, 404, corsOrigin)
     } catch (error) {
       const status = Number(error?.status) || 500
-      const message = status < 500 ? error.message : 'The request could not be completed.'
-      console.error('Worker HTTP request failed:', error instanceof Error ? error.message : 'unknown error')
+      const detail = error instanceof Error ? error.message : 'unknown error'
+      console.error('Worker HTTP request failed:', detail)
+      const message = status < 500 ? detail : 'GRL Creations could not complete this request on the server. The Worker logs have the details; check your connection and try again shortly.'
       return json({ error: message }, status, corsOrigin)
     }
   },

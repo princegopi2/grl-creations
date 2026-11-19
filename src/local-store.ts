@@ -181,6 +181,12 @@ export const localStore = {
   }),
   deleteAccount: (id: string) => api<{ ok: boolean; revoked: boolean }>(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getVideos: async () => { await ensureMigrated(); return api<VideoRecord[]>('/api/videos') },
+  renameVideo: async (id: string, name: string) => {
+    await ensureMigrated()
+    return api<VideoRecord>(`/api/videos/${encodeURIComponent(id)}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+    })
+  },
   getVideoUrl: async (video: VideoRecord) => {
     if (!video.contentUrl) throw new Error('The local video file is not available for preview.')
     return video.contentUrl

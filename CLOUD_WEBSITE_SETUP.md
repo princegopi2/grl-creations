@@ -25,7 +25,7 @@ This is the hosting checklist for GRL Creations' responsive website/PWA, which c
    - `VITE_SUPABASE_URL` = the Supabase Project URL
    - `VITE_SUPABASE_PUBLISHABLE_KEY` = the Supabase publishable key
    - `VITE_WORKER_API_URL` = the public HTTPS base address of the GRL Creations worker (only after it is deployed)
-   - `VITE_CLOUD_MAX_VIDEO_BYTES` = `52428800` for Supabase Free's 50 MB per-video limit. The planned server-side quota is 100 MB of active video per user.
+   - `VITE_CLOUD_MAX_VIDEO_BYTES` = `52428800` for Supabase Free's 50 MB per-video limit. The stored-video quota is 1 GB per account, enforced by the database after migration `20261118000100_storage_quota_and_video_rename.sql` is applied; keep this per-file setting distinct from the account total.
 
    Vite embeds `VITE_` settings when it builds the website, so configure them before each deployment. Do not add a Supabase secret key or `GOOGLE_CLIENT_SECRET` as a `VITE_` variable.
 
